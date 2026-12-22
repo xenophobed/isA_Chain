@@ -106,3 +106,173 @@ describe("ISAAgentLeaseRegistry - Audit Anchoring", function () {
     expect(isVerified2).to.be.true;
   });
 });
+
+describe("ISAAgentLeaseRegistry - Lease Payment Domain Enforcement", function () {
+  let registry;
+  let owner;
+  let hardwareWallet;
+
+  const did = "did:isa:0x1111111111111111111111111111111111111111";
+  const makeLeaseId = (label) => ethers.utils.keccak256(ethers.utils.toUtf8Bytes(label));
+
+  beforeEach(async function () {
+    [owner, hardwareWallet] = await ethers.getSigners();
+    const ISAAgentLeaseRegistry = await ethers.getContractFactory("ISAAgentLeaseRegistry");
+    registry = await ISAAgentLeaseRegistry.deploy();
+    await registry.deployed();
+  });
+
+  it("allows payment to an exact allowed domain and increments spentBudget", async function () {
+    const leaseId = makeLeaseId("lease-exact-allowed");
+    await registry.grantSmartAccountLease(
+      leaseId,
+      did,
+      hardwareWallet.address,
+      3600,
+      "pay:autonomous",
+      1000,
+      "approved.example"
+    );
+
+    const tx = await registry.recordLeasePayment(leaseId, did, 250, "approved.example");
+    await expect(tx).to.emit(registry, "LeasePaymentExecuted");
+
+    const lease = await registry.leases(leaseId);
+    expect(lease.spentBudget).to.equal(250);
+  });
+
+  it("supports comma-separated allowlists with whitespace, case-insensitivity, and subdomains", async function () {
+    const leaseId = makeLeaseId("lease-csv-allowed");
+    await registry.grantSmartAccountLease(
+      leaseId,
+      did,
+      hardwareWallet.address,
+      3600,
+      "pay:autonomous",
+      1000,
+      " approved.example , Backup.Example "
+    );
+
+    await registry.recordLeasePayment(leaseId, did, 100, "APPROVED.EXAMPLE");
+    await registry.recordLeasePayment(leaseId, did, 150, "api.approved.example");
+    await registry.recordLeasePayment(leaseId, did, 200, "Sub.backup.example");
+
+    const lease = await registry.leases(leaseId);
+    expect(lease.spentBudget).to.equal(450);
+  });
+
+  it("reverts for disallowed domains and does not increment spentBudget", async function () {
+    const leaseId = makeLeaseId("lease-disallowed");
+    await registry.grantSmartAccountLease(
+      leaseId,
+      did,
+      hardwareWallet.address,
+      3600,
+      "pay:autonomous",
+      1000,
+      "approved.example"
+    );
+
+    await registry.recordLeasePayment(leaseId, did, 200, "approved.example");
+
+    const disallowedDomains = [
+      "evil.example",
+      "evil-approved.example",
+      "approved.example.evil.com",
+      ".approved.example",
+      "sub..approved.example",
+      "https://api.approved.example",
+      "evil.com@api.approved.example",
+      "evil.com/x.approved.example",
+      "approved.example,evil.example",
+      "",
+      "   ",
+    ];
+
+    for (const domain of disallowedDomains) {
+      await expect(
+        registry.recordLeasePayment(leaseId, did, 100, domain)
+      ).to.be.revertedWith("DomainUnauthorized: targetDomain not in allowedDomains");
+    }
+
+    const lease = await registry.leases(leaseId);
+    expect(lease.spentBudget).to.equal(200);
+  });
+
+  it("fails closed when allowedDomains is empty or contains only delimiters/whitespace", async function () {
+    const emptyLeaseId = makeLeaseId("lease-empty-domains");
+    await registry.grantSmartAccountLease(
+      emptyLeaseId,
+      did,
+      hardwareWallet.address,
+      3600,
+      "pay:autonomous",
+      1000,
+      ""
+    );
+
+    await expect(
+      registry.recordLeasePayment(emptyLeaseId, did, 100, "approved.example")
+    ).to.be.revertedWith("DomainUnauthorized: targetDomain not in allowedDomains");
+    expect((await registry.leases(emptyLeaseId)).spentBudget).to.equal(0);
+
+    const delimOnlyLeaseId = makeLeaseId("lease-delim-only-domains");
+    await registry.grantSmartAccountLease(
+      delimOnlyLeaseId,
+      did,
+      hardwareWallet.address,
+      3600,
+      "pay:autonomous",
+      1000,
+      " , , "
+    );
+
+    await expect(
+      registry.recordLeasePayment(delimOnlyLeaseId, did, 100, "approved.example")
+    ).to.be.revertedWith("DomainUnauthorized: targetDomain not in allowedDomains");
+    expect((await registry.leases(delimOnlyLeaseId)).spentBudget).to.equal(0);
+
+    const leadingDotLeaseId = makeLeaseId("lease-leading-dot-domain");
+    await registry.grantSmartAccountLease(
+      leadingDotLeaseId,
+      did,
+      hardwareWallet.address,
+      3600,
+      "pay:autonomous",
+      1000,
+      ".approved.example"
+    );
+
+    await expect(
+      registry.recordLeasePayment(leadingDotLeaseId, did, 100, "api.approved.example")
+    ).to.be.revertedWith("DomainUnauthorized: targetDomain not in allowedDomains");
+    expect((await registry.leases(leadingDotLeaseId)).spentBudget).to.equal(0);
+  });
+
+  it("allows any non-empty domain when allowedDomains explicitly includes wildcard '*'", async function () {
+    const wildcardLeaseId = makeLeaseId("lease-wildcard");
+    await registry.grantSmartAccountLease(
+      wildcardLeaseId,
+      did,
+      hardwareWallet.address,
+      3600,
+      "pay:autonomous",
+      1000,
+      "*"
+    );
+
+    await registry.recordLeasePayment(wildcardLeaseId, did, 300, "any.domain.example");
+    expect((await registry.leases(wildcardLeaseId)).spentBudget).to.equal(300);
+
+    await expect(
+      registry.recordLeasePayment(wildcardLeaseId, did, 100, "")
+    ).to.be.revertedWith("DomainUnauthorized: targetDomain not in allowedDomains");
+    expect((await registry.leases(wildcardLeaseId)).spentBudget).to.equal(300);
+
+    const basicLeaseId = makeLeaseId("lease-basic-wildcard");
+    await registry.grantLease(basicLeaseId, did, hardwareWallet.address, 3600, "mcp:exec");
+    await expect(
+      registry.recordLeasePayment(basicLeaseId, did, 1, "any.domain.example")
+    ).to.be.revertedWith("BudgetExceeded: payment exceeds maxAutonomousBudget");
+  });
+});
