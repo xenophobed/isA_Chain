@@ -128,7 +128,7 @@ contract ISAAgentLeaseRegistry {
     }
 
     /**
-     * @notice Executes and audits an autonomous payment against an active lease, strictly enforcing budget limits (#1853).
+     * @notice Executes and audits an autonomous payment against an active lease, strictly enforcing domain and budget limits (#1853).
      */
     function recordLeasePayment(
         bytes32 leaseId,
@@ -140,10 +140,117 @@ contract ISAAgentLeaseRegistry {
         require(valid, reason);
 
         ActionLease storage lease = leases[leaseId];
+        require(
+            _isDomainAllowed(lease.allowedDomains, targetDomain),
+            "DomainUnauthorized: targetDomain not in allowedDomains"
+        );
         require(lease.spentBudget + amount <= lease.maxAutonomousBudget, "BudgetExceeded: payment exceeds maxAutonomousBudget");
 
         lease.spentBudget += amount;
         emit LeasePaymentExecuted(leaseId, amount, lease.spentBudget, targetDomain, block.timestamp);
+    }
+
+    /**
+     * @dev Checks whether targetDomain matches lease.allowedDomains (comma-separated, ASCII case-insensitive).
+     * Fails closed for empty/whitespace-only targetDomain or allowlist; "*" explicitly allows any non-empty domain.
+     * Supports exact domain matches and dot-boundary subdomain matches (e.g., "api.approved.example" for "approved.example").
+     */
+    function _isDomainAllowed(
+        string memory allowedDomains,
+        string calldata targetDomain
+    ) internal pure returns (bool) {
+        bytes memory target = bytes(targetDomain);
+        (uint256 targetStart, uint256 targetEnd) = _trimAsciiBounds(target, 0, target.length);
+        if (targetStart == targetEnd) {
+            return false;
+        }
+
+        bytes memory allowed = bytes(allowedDomains);
+        uint256 len = allowed.length;
+        uint256 tokenStart = 0;
+
+        for (uint256 i = 0; i <= len; i++) {
+            if (i == len || allowed[i] == ",") {
+                (uint256 entryStart, uint256 entryEnd) = _trimAsciiBounds(allowed, tokenStart, i);
+                if (entryStart < entryEnd) {
+                    if (entryEnd - entryStart == 1 && allowed[entryStart] == "*") {
+                        return true;
+                    }
+                    if (_domainMatches(target, targetStart, targetEnd, allowed, entryStart, entryEnd)) {
+                        return true;
+                    }
+                }
+                tokenStart = i + 1;
+            }
+        }
+
+        return false;
+    }
+
+    function _domainMatches(
+        bytes memory target,
+        uint256 targetStart,
+        uint256 targetEnd,
+        bytes memory allowed,
+        uint256 entryStart,
+        uint256 entryEnd
+    ) internal pure returns (bool) {
+        if (allowed[entryStart] == ".") {
+            return false;
+        }
+        uint256 targetLen = targetEnd - targetStart;
+        uint256 entryLen = entryEnd - entryStart;
+        uint256 compareOffset;
+
+        if (targetLen == entryLen) {
+            compareOffset = targetStart;
+        } else if (targetLen > entryLen + 1) {
+            uint256 dotIdx = targetEnd - entryLen - 1;
+            if (target[dotIdx] != "." || target[dotIdx - 1] == ".") {
+                return false;
+            }
+            for (uint256 j = targetStart; j < dotIdx; j++) {
+                bytes1 c = target[j];
+                if (c == "/" || c == ":" || c == "@" || c == "?" || c == "#" || _isWhitespace(c)) {
+                    return false;
+                }
+            }
+            compareOffset = dotIdx + 1;
+        } else {
+            return false;
+        }
+
+        for (uint256 i = 0; i < entryLen; i++) {
+            if (_toLowerAscii(target[compareOffset + i]) != _toLowerAscii(allowed[entryStart + i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function _trimAsciiBounds(
+        bytes memory data,
+        uint256 start,
+        uint256 end
+    ) internal pure returns (uint256, uint256) {
+        while (start < end && _isWhitespace(data[start])) {
+            start++;
+        }
+        while (end > start && _isWhitespace(data[end - 1])) {
+            end--;
+        }
+        return (start, end);
+    }
+
+    function _isWhitespace(bytes1 b) internal pure returns (bool) {
+        return b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d;
+    }
+
+    function _toLowerAscii(bytes1 b) internal pure returns (bytes1) {
+        if (b >= 0x41 && b <= 0x5a) {
+            return bytes1(uint8(b) + 32);
+        }
+        return b;
     }
 
     /**
